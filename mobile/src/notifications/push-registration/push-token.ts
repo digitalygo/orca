@@ -3,6 +3,7 @@ import type {
   MobilePushApnsEnvironment,
   MobilePushPlatform
 } from '../../../../src/shared/notifications/mobile-push-contract'
+import { isDigitalygoAndroidPackage } from '../../digitalygo/android-package'
 
 // Use raw APNs/FCM tokens because Orca’s gateway talks directly to providers, not Expo’s push service.
 
@@ -27,7 +28,14 @@ function toMobilePushToken(raw: { type: string; data: unknown }): MobilePushToke
   return raw.type === 'android' ? { platform: 'android', token: raw.data } : null
 }
 
+function pushRegistrationEnabled(): boolean {
+  return !isDigitalygoAndroidPackage()
+}
+
 export async function getDevicePushToken(): Promise<MobilePushToken | null> {
+  if (!pushRegistrationEnabled()) {
+    return null
+  }
   try {
     return toMobilePushToken(await Notifications.getDevicePushTokenAsync())
   } catch {
@@ -36,6 +44,9 @@ export async function getDevicePushToken(): Promise<MobilePushToken | null> {
 }
 
 export function addPushTokenListener(listener: (token: MobilePushToken) => void): () => void {
+  if (!pushRegistrationEnabled()) {
+    return () => {}
+  }
   try {
     const subscription = Notifications.addPushTokenListener((raw) => {
       const token = toMobilePushToken(raw)

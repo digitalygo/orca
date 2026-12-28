@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "scope": {
+    "kind": "trusted-default-branch-source",
+    "distribution": "Executable source distributed directly from the trusted default branch; no published release artifacts exist at this revision.",
+    "releases": "none",
+    "branch_policy": "schedule and trusted workflow_dispatch on refs/heads/<default branch> only"
+  },
+  "source_subjects": [
+    {
+      "artifact": "source/root-pnpm",
+      "path": "pnpm-lock.yaml",
+      "manifest": "package.json",
+      "ecosystem": "pnpm",
+      "trivy_type": "pnpm",
+      "trivy_target": "pnpm-lock.yaml",
+      "lockfile_version": "9.0",
+      "include_dev": true,
+      "coverage": "Desktop, CLI, orcad/server host, and root workspace packages"
+    },
+    {
+      "artifact": "source/mobile-pnpm",
+      "path": "mobile/pnpm-lock.yaml",
+      "manifest": "mobile/package.json",
+      "ecosystem": "pnpm",
+      "trivy_type": "pnpm",
+      "trivy_target": "pnpm-lock.yaml",
+      "lockfile_version": "9.0",
+      "include_dev": true,
+      "coverage": "Mobile app, native modules, and mobile workspace packages"
+    },
+    {
+      "artifact": "source/cloud-pnpm",
+      "path": "cloud/pnpm-lock.yaml",
+      "manifest": "cloud/package.json",
+      "ecosystem": "pnpm",
+      "trivy_type": "pnpm",
+      "trivy_target": "pnpm-lock.yaml",
+      "lockfile_version": "9.0",
+      "include_dev": true,
+      "coverage": "Cloud relay, push, relay-edge, connector-wake, and cloud workspace packages"
+    },
+    {
+      "artifact": "source/native-orca-sidecar-cargo",
+      "path": "native/orca-sidecar/Cargo.lock",
+      "manifest": "native/orca-sidecar/Cargo.toml",
+      "ecosystem": "cargo",
+      "trivy_type": "cargo",
+      "trivy_target": "Cargo.lock",
+      "lockfile_version": "4",
+      "include_dev": false,
+      "coverage": "orca-sidecar filesystem watcher shipped with the app and server"
+    },
+    {
+      "artifact": "source/native-orca-terminal-host-cargo",
+      "path": "native/orca-terminal-host/Cargo.lock",
+      "manifest": "native/orca-terminal-host/Cargo.toml",
+      "ecosystem": "cargo",
+      "trivy_type": "cargo",
+      "trivy_target": "Cargo.lock",
+      "lockfile_version": "4",
+      "include_dev": false,
+      "coverage": "orca-terminal-host PTY host shipped with desktop and server artifacts"
+    },
+    {
+      "artifact": "source/native-windows-agent-hook-cargo",
+      "path": "native/windows-agent-hook/Cargo.lock",
+      "manifest": "native/windows-agent-hook/Cargo.toml",
+      "ecosystem": "cargo",
+      "trivy_type": "cargo",
+      "trivy_target": "Cargo.lock",
+      "lockfile_version": "4",
+      "include_dev": false,
+      "coverage": "Windows agent hook helper shipped under resources/bin"
+    },
+    {
+      "artifact": "source/native-windows-cli-launcher-cargo",
+      "path": "native/windows-cli-launcher/Cargo.lock",
+      "manifest": "native/windows-cli-launcher/Cargo.toml",
+      "ecosystem": "cargo",
+      "trivy_type": "cargo",
+      "trivy_target": "Cargo.lock",
+      "lockfile_version": "4",
+      "include_dev": false,
+      "coverage": "Windows CLI launcher helpers shipped under resources/bin"
+    }
+  ],
+  "excluded_lockfiles": [
+    {
+      "path": "docs/site/pnpm-lock.yaml",
+      "ecosystem": "pnpm",
+      "reason": "Documentation site tooling; not distributed as an executable Orca artifact"
+    },
+    {
+      "path": "config/audit-tools/pnpm-lock.yaml",
+      "ecosystem": "pnpm",
+      "reason": "Isolated developer audit tooling; not distributed with Orca"
+    },
+    {
+      "path": "mobile/Gemfile.lock",
+      "ecosystem": "bundler",
+      "reason": "Mobile release and signing tooling (fastlane, CocoaPods); not shipped at runtime"
+    }
+  ],
+  "unscanned_inventory": [
+    {
+      "scope": "mobile/modules/*/android/build.gradle",
+      "ecosystem": "gradle",
+      "status": "no_committed_lockfile",
+      "detail": "Android module manifests pin direct and constrained coordinates, including com.google.mlkit:genai-speech-recognition:1.0.0-alpha1, com.google.guava:guava:33.8.0-android, org.brotli:dec:0.1.2, androidx.webkit:webkit:1.14.0, org.json:json:20240303, junit:junit:4.13.2, Expo-managed constraints, and transitive versions.",
+      "next_step": "Commit a reproducible Gradle dependency lock or resolved SBOM and add a scanner-supported subject when Trivy coverage of that lock is verified"
+    },
+    {
+      "scope": "mobile/packages/expo-two-way-audio/android/build.gradle",
+      "ecosystem": "gradle",
+      "status": "no_committed_lockfile",
+      "detail": "Android audio module declares com.google.mlkit:genai-speech-recognition:1.0.0-alpha1 and constrains com.google.guava:guava:33.8.0-android; no Gradle lockfile is committed.",
+      "next_step": "Commit a reproducible Gradle dependency lock or resolved SBOM and add a scanner-supported subject when Trivy coverage of that lock is verified"
+    },
+    {
+      "scope": "mobile/ios and mobile/plugins/ios-pod-deployment-target-floor.js",
+      "ecosystem": "cocoapods",
+      "status": "no_committed_lockfile",
+      "detail": "Expo prebuild generates the iOS Podfile and Pods at build time; no committed Podfile.lock or Pods manifest exists in the repository.",
+      "next_step": "Resolve the published iOS release SBOM or committed Podfile.lock and add it as a published artifact subject under the release hook"
+    },
+    {
+      "scope": "mobile/Gemfile.lock",
+      "ecosystem": "bundler",
+      "status": "excluded_non_distributed",
+      "detail": "Fastlane 2.240.1, CocoaPods 1.17.0, and their transitive gems are release tooling pinned in the repository but not shipped as Orca runtime code.",
+      "next_step": "Keep release-only dependency review with release tooling ownership; add a separate tooling inventory if release-tool vulnerabilities enter scope"
+    },
+    {
+      "scope": "native/computer-use-macos/Package.swift",
+      "ecosystem": "swift",
+      "status": "scanner_unsupported",
+      "detail": "Swift package has local targets only and no external package dependencies; the Swift toolchain and macOS SDK pins are not scanned by Trivy lockfile scanning.",
+      "next_step": "Track toolchain/SDK updates separately and add published app artifact or SBOM scanning for bundled binary coverage"
+    },
+    {
+      "scope": "native/*.c, native/*/*.c, native/*/*.m, native/*/*.swift, native/*/binding.gyp",
+      "ecosystem": "c/objc/swift",
+      "status": "scanner_unsupported",
+      "detail": "Compiled native helpers (including computer-use platform code, Wayland clipboard publisher, journal file lock, provider exec, worktree copy-on-write, and macOS add-ons) have no package-manager lockfile; compiler and system-library inputs are not represented in Trivy lockfile scans.",
+      "next_step": "Add published binary or SBOM artifact scanning and explicit toolchain/system-library review when these helpers ship"
+    },
+    {
+      "scope": "native/computer-use-linux/runtime.py, native/linux-launcher-badge/launcher-badge.py, native/*/test_*.py",
+      "ecosystem": "python",
+      "status": "no_committed_lockfile",
+      "detail": "Python helper and test scripts use the standard library plus system-provided gi/PyGObject where applicable; no Python manifest or lockfile is committed.",
+      "next_step": "Create an explicit manifest/lock if third-party Python packages are added and inventory that lock"
+    },
+    {
+      "scope": "package.json engines.node, cloud/.node-version, packageManager, config/.bun-version, native/rust-toolchain.toml",
+      "ecosystem": "runtime/toolchain",
+      "status": "runtime_pin",
+      "detail": "Product runtime pins are Node 24 (cloud/.node-version 24.22.2), pnpm 12.18.0, Bun 1.5.0 (config/.bun-version), and Rust 1.101.0 (native/rust-toolchain.toml). Trivy lockfile scanning does not evaluate compiler or runtime CVEs.",
+      "next_step": "Monitor runtime and toolchain vendor advisories separately and scan published artifacts built with these pins"
+    },
+    {
+      "scope": "Electron 45.8.2 and bundled native binaries/optional platform packages",
+      "ecosystem": "bundled-binary",
+      "status": "bundled_binary",
+      "detail": "The JS package metadata is in pnpm-lock.yaml, but the bundled Electron Chromium/Node runtime, ripgrep or other downloaded/prebuilt binaries, and platform-specific native addons are not individually scanned in this source lockfile slice.",
+      "next_step": "Scan published platform artifacts or release SBOMs with image/filesystem scanning under the release artifact hook"
+    },
+    {
+      "scope": "cloud/apps/push/Dockerfile, cloud/apps/relay/Dockerfile, cloud/apps/relay-ingress/Dockerfile, native/wayland-clipboard/Dockerfile",
+      "ecosystem": "container/os-packages",
+      "status": "published_artifact_pending_hook",
+      "detail": "Container base images, apk/apt packages, and built runtime layers are not covered by source lockfile scanning; cloud JS dependencies are covered by source/cloud-pnpm only.",
+      "next_step": "Resolve published container digests per platform and scan the exact immutable image digests through the later release artifact hook"
+    },
+    {
+      "scope": "config/benchmarks/computer-use/electron/package.json and tests/e2e/fixtures/docker-ssh-host/Dockerfile",
+      "ecosystem": "test/benchmark-fixture",
+      "status": "excluded_non_distributed",
+      "detail": "Benchmark and E2E test fixtures are not shipped to users and have no production lockfile.",
+      "next_step": "No monitoring action unless a fixture becomes a distributed artifact"
+    },
+    {
+      "scope": "published releases, packages, SDKs, installers, mobile store builds, or server tarballs",
+      "ecosystem": "published-artifact",
+      "status": "published_artifact_pending_hook",
+      "detail": "No releases or tags exist at this reviewed revision; scanning main is source monitoring only and is not coverage of a released artifact, platform build, or published image.",
+      "next_step": "Add release-specific entries to published_artifacts only after resolving exact immutable published subjects and their release dependency inventory, then extend the scanner for those entries"
+    }
+  ],
+  "published_artifacts": []
+}

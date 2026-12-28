@@ -15,6 +15,7 @@ const REVIEWED_ROOT_ENTRIES = new Set([
   '.claude',
   '.coderabbit.yaml',
   '.mcp.json',
+  '.security',
   'cloud',
   'opencode.json'
 ])

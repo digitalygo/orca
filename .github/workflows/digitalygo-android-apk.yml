@@ -1,0 +1,355 @@
+name: Digitalygo Android APK
+
+# Fork-only artifact-only signed APK preparation for the first beta. Upstream release automation stays untouched.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: digitalygo-android-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ORCA_BACKGROUND_LAUNCH: '1'
+  # React Native 0.88.2 template buildToolsVersion and Temurin 17 release with CVE-2026-114938 fix.
+  ANDROID_BUILD_TOOLS_VERSION: '37.0.0'
+  TEMURIN_JAVA_VERSION: '17.0.21.1+2'
+
+jobs:
+  preflight:
+    name: Verify manual default-branch dispatch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      sha: ${{ steps.validate.outputs.sha }}
+    steps:
+      - name: Validate repository, trigger, ref, and SHA
+        id: validate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error title=Refusing Android APK build::$*"; exit 1; }
+          [[ "$REPOSITORY" == "digitalygo/orca" ]] || fail "only digitalygo/orca is allowed, got '$REPOSITORY'."
+          [[ "$EVENT_NAME" == "workflow_dispatch" ]] || fail "only workflow_dispatch is allowed, got '$EVENT_NAME'."
+          [[ "$REF_TYPE" == "branch" ]] || fail "only branch dispatches are allowed, got '$REF_TYPE'."
+          [[ "$DEFAULT_BRANCH" == "main" ]] || fail "default branch must be main, got '$DEFAULT_BRANCH'."
+          [[ "$REF" == "refs/heads/main" ]] || fail "only refs/heads/main is allowed, got '$REF'."
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || fail "expected a 40-character lowercase commit SHA, got '$SHA'."
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Validated digitalygo/orca workflow_dispatch on refs/heads/main at $SHA."
+
+  build-android-apk:
+    needs: preflight
+    if: success() && needs.preflight.result == 'success' && needs.preflight.outputs.sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment:
+      name: android-signing
+    permissions:
+      contents: read
+    env:
+      ORCA_ANDROID_FLAVOR: digitalygo
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      tag: ${{ steps.meta.outputs.tag }}
+      commit: ${{ steps.meta.outputs.commit }}
+      sha256: ${{ steps.verify.outputs.sha256 }}
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            config
+            mobile
+            resources/icon-source
+            src/packages
+            src/shared
+
+      - name: Resolve repository Node pin
+        id: node-pin
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          node_version="$(node -e "const fs=require('node:fs');const text=fs.readFileSync('src/shared/node-runtime/node-runtime-pin.ts','utf8');const match=/export const NODE_RUNTIME_PIN[\\s\\S]*?version:\\s*'([^']+)'/.exec(text);if(!match)process.exit(1);process.stdout.write(match[1])")"
+          [[ "$node_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Missing exact Node version in src/shared/node-runtime/node-runtime-pin.ts."; exit 1; }
+          echo "node_version=$node_version" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ steps.node-pin.outputs.node_version }}
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2
+        with:
+          install: false
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.TEMURIN_JAVA_VERSION }}
+
+      - name: Verify selected toolchain versions
+        id: toolchain
+        shell: bash
+        env:
+          EXPECTED_NODE_VERSION: ${{ steps.node-pin.outputs.node_version }}
+          EXPECTED_JAVA_VERSION: ${{ env.TEMURIN_JAVA_VERSION }}
+          EXPECTED_BUILD_TOOLS_VERSION: ${{ env.ANDROID_BUILD_TOOLS_VERSION }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          actual_node="$(node --version)"
+          [[ "$actual_node" == "v$EXPECTED_NODE_VERSION" ]] || fail "Expected Node v$EXPECTED_NODE_VERSION from repository pin, got $actual_node."
+          java_version="$(java -version 2>&1)"
+          printf '%s\n' "$java_version"
+          [[ "$java_version" == *"Temurin-$EXPECTED_JAVA_VERSION"* ]] || fail "Expected Temurin $EXPECTED_JAVA_VERSION, got: $java_version"
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          [[ -n "$sdk" ]] || fail "ANDROID_SDK_ROOT or ANDROID_HOME is not set."
+          build_tools="$sdk/build-tools/$EXPECTED_BUILD_TOOLS_VERSION"
+          for tool in aapt apksigner; do
+            [[ -x "$build_tools/$tool" ]] || fail "Android build-tools $EXPECTED_BUILD_TOOLS_VERSION is missing $tool under $sdk."
+          done
+          echo "build_tools_dir=$build_tools" >> "$GITHUB_OUTPUT"
+          echo "Verified Node $actual_node, Temurin $EXPECTED_JAVA_VERSION, Android build-tools $EXPECTED_BUILD_TOOLS_VERSION."
+
+      - name: Check signing environment
+        shell: bash
+        env:
+          ORCA_ANDROID_KEYSTORE_BASE64: ${{ secrets.ORCA_ANDROID_KEYSTORE_BASE64 }}
+          ORCA_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ORCA_ANDROID_KEYSTORE_PASSWORD }}
+          ORCA_ANDROID_KEY_ALIAS: ${{ secrets.ORCA_ANDROID_KEY_ALIAS }}
+          ORCA_ANDROID_KEY_PASSWORD: ${{ secrets.ORCA_ANDROID_KEY_PASSWORD }}
+          ORCA_ANDROID_SIGNER_SHA256: ${{ vars.ORCA_ANDROID_SIGNER_SHA256 }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in ORCA_ANDROID_KEYSTORE_BASE64 ORCA_ANDROID_KEYSTORE_PASSWORD ORCA_ANDROID_KEY_ALIAS ORCA_ANDROID_KEY_PASSWORD ORCA_ANDROID_SIGNER_SHA256; do
+            if [ -z "${!name:-}" ]; then
+              missing+=("$name")
+            fi
+          done
+          if [ "${#missing[@]}" -ne 0 ]; then
+            echo "::error::Android signing configuration is incomplete. Missing: ${missing[*]}. Configure the android-signing environment secrets and repository variable ORCA_ANDROID_SIGNER_SHA256."
+            exit 1
+          fi
+          fingerprint="$(printf '%s' "$ORCA_ANDROID_SIGNER_SHA256" | tr -d ' :-' | tr '[:lower:]' '[:upper:]')"
+          if [[ ! "$fingerprint" =~ ^[0-9A-F]{64}$ ]]; then
+            echo "::error::ORCA_ANDROID_SIGNER_SHA256 must be a SHA-256 certificate digest (64 hex characters)."
+            exit 1
+          fi
+
+      - name: Resolve committed Android release identity
+        id: meta
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.preflight.outputs.sha }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs')
+          const { execFileSync } = require('node:child_process')
+          const fail = (message) => {
+            console.error(message)
+            process.exit(1)
+          }
+          const app = JSON.parse(fs.readFileSync('app.json', 'utf8')).expo
+          if (!app || typeof app !== 'object') fail('app.json is missing expo config')
+          const version = String(app.version ?? '').trim()
+          if (!/^\d+\.\d+\.\d+$/.test(version)) fail('committed mobile version must use x.y.z')
+          const versionCode = Number(app.android?.versionCode)
+          if (!Number.isSafeInteger(versionCode) || versionCode <= 0) {
+            fail('committed android.versionCode must be a positive integer')
+          }
+          if (app.android?.package !== 'dev.orca.app') {
+            fail(`unexpected committed upstream Android package: ${app.android?.package}`)
+          }
+          const commit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+          if (!/^[0-9a-f]{40}$/.test(commit)) fail('could not resolve exact commit')
+          if (commit !== process.env.EXPECTED_SHA) fail('checked out commit does not match validated workflow commit')
+          const tag = `digitalygo-android-apk-v${versionCode}`
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            [
+              `version=${version}`,
+              `version_code=${versionCode}`,
+              `tag=${tag}`,
+              `commit=${commit}`,
+              ''
+            ].join('\n')
+          )
+          console.log(`Committed Android release ${version} versionCode ${versionCode}, tag ${tag}, commit ${commit}`)
+          NODE
+
+      - name: Install mobile dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify fork and upstream Expo config flavors
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+          EXPECTED_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          fork_config="$RUNNER_TEMP/expo-fork-config.json"
+          upstream_config="$RUNNER_TEMP/expo-upstream-config.json"
+          pnpm exec expo config --type prebuild --json > "$fork_config"
+          env -u ORCA_ANDROID_FLAVOR pnpm exec expo config --type prebuild --json > "$upstream_config"
+          if ORCA_ANDROID_FLAVOR=invalid pnpm exec expo config --type public --json >/dev/null 2>&1; then
+            echo "::error::Unsupported ORCA_ANDROID_FLAVOR was accepted by app.config.js."
+            exit 1
+          fi
+          CONFIG_DIR="$RUNNER_TEMP" EXPECTED_VERSION="$EXPECTED_VERSION" EXPECTED_VERSION_CODE="$EXPECTED_VERSION_CODE" node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const fail = (message) => {
+            console.error(message)
+            process.exit(1)
+          }
+          const root = (raw) => (raw.expo && typeof raw.expo === 'object' ? raw.expo : raw)
+          const read = (name) =>
+            root(JSON.parse(fs.readFileSync(path.join(process.env.CONFIG_DIR, name), 'utf8')))
+          const fork = read('expo-fork-config.json')
+          const upstream = read('expo-upstream-config.json')
+          const expectedVersion = process.env.EXPECTED_VERSION
+          const expectedVersionCode = Number(process.env.EXPECTED_VERSION_CODE)
+          if (fork.android?.package !== 'it.digitalygo.orca') fail('fork Expo config does not use it.digitalygo.orca')
+          if (Object.hasOwn(fork.android ?? {}, 'googleServicesFile')) {
+            fail('fork Expo config still declares googleServicesFile')
+          }
+          const extra = fork.extra?.orcaFork
+          if (!extra || extra.flavor !== 'digitalygo' || extra.androidPackage !== 'it.digitalygo.orca') {
+            fail('fork Expo config is missing orcaFork identity')
+          }
+          const release = extra.release ?? {}
+          const androidUpdate = release.androidUpdate ?? {}
+          const feedback = release.feedback ?? {}
+          if (androidUpdate.enabled !== false || Object.hasOwn(androidUpdate, 'repository') || Object.hasOwn(androidUpdate, 'tagPrefix')) {
+            fail('fork Android update destination must stay disabled for the first beta')
+          }
+          if (feedback.enabled !== false || Object.hasOwn(feedback, 'url')) {
+            fail('fork feedback destination must stay disabled for the first beta')
+          }
+          if (release.push?.enabled !== false) fail('fork push registration must stay disabled for the first beta')
+          const buildConfig = extra.build ?? {}
+          if (buildConfig.allowUpstreamFcm !== false || Object.hasOwn(buildConfig, 'googleServicesFile')) {
+            fail('fork build config must disallow upstream FCM')
+          }
+          if (String(fork.version) !== expectedVersion) fail('fork Expo config version does not match committed app.json')
+          if (Number(fork.android?.versionCode) !== expectedVersionCode) {
+            fail('fork Expo config versionCode does not match committed app.json')
+          }
+          if (upstream.android?.package !== 'dev.orca.app') fail('upstream Expo flavor package changed')
+          if (typeof upstream.android?.googleServicesFile !== 'string' || upstream.android.googleServicesFile.length === 0) {
+            fail('upstream Expo flavor lost its Google services configuration')
+          }
+          if (upstream.extra?.orcaFork !== undefined) fail('upstream Expo flavor leaked fork configuration')
+          if (String(upstream.version) !== expectedVersion || Number(upstream.android?.versionCode) !== expectedVersionCode) {
+            fail('upstream Expo flavor version changed')
+          }
+          console.log('Expo config flavors verified: fork it.digitalygo.orca without FCM; upstream dev.orca.app unchanged')
+          NODE
+
+      - name: Expo prebuild Android
+        env:
+          ORCA_ANDROID_FLAVOR: digitalygo
+        run: pnpm exec expo prebuild --platform android --no-install
+
+      - name: Verify generated Android fork project
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f android/app/build.gradle
+          grep -Eq "namespace[[:space:]]*=?[[:space:]]*['\"]it\.digitalygo\.orca['\"]" android/app/build.gradle
+          grep -Eq "applicationId[[:space:]]*=?[[:space:]]*['\"]it\.digitalygo\.orca['\"]" android/app/build.gradle
+          grep -Fq 'orca: release signing' android/app/build.gradle
+          grep -Fq 'signingConfig orcaReleaseSigningConfig(signingConfigs)' android/app/build.gradle
+          if [ -n "$(find android -type f -name 'google-services.json' -print -quit)" ]; then
+            echo '::error::Fork Android project contains google-services.json; upstream FCM configuration is disallowed.'
+            exit 1
+          fi
+          google_services_lines="$(grep -R -I -n 'com\.google\.gms\.google-services' android --include='*.gradle' --include='*.gradle.kts' | grep -Ev ':[0-9]+:[[:space:]]*//' || true)"
+          if [ -n "$google_services_lines" ]; then
+            echo '::error::Fork Android project applies the upstream Google services plugin.'
+            exit 1
+          fi
+
+      - name: Decode Android release keystore
+        shell: bash
+        env:
+          ORCA_ANDROID_KEYSTORE_BASE64: ${{ secrets.ORCA_ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keystore="$RUNNER_TEMP/orca-android-release.keystore"
+          rm -f "$keystore"
+          printf '%s' "$ORCA_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          test -s "$keystore"
+
+      - name: Build signed release APK
+        env:
+          ORCA_ANDROID_REQUIRE_RELEASE_SIGNING: 'true'
+          ORCA_ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/orca-android-release.keystore
+          ORCA_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ORCA_ANDROID_KEYSTORE_PASSWORD }}
+          ORCA_ANDROID_KEY_ALIAS: ${{ secrets.ORCA_ANDROID_KEY_ALIAS }}
+          ORCA_ANDROID_KEY_PASSWORD: ${{ secrets.ORCA_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd android
+          ./gradlew assembleRelease --parallel --build-cache \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+
+      - name: Remove Android release keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/orca-android-release.keystore"
+
+      - name: Verify signed APK and stage clean artifact
+        id: verify
+        shell: bash
+        env:
+          ORCA_ANDROID_SIGNER_SHA256: ${{ vars.ORCA_ANDROID_SIGNER_SHA256 }}
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+          EXPECTED_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          EXPECTED_COMMIT: ${{ steps.meta.outputs.commit }}
+          EXPECTED_TAG: ${{ steps.meta.outputs.tag }}
+          BUILD_TOOLS_DIR: ${{ steps.toolchain.outputs.build_tools_dir }}
+        run: |
+          set -euo pipefail
+          node scripts/verify-android-apk.mjs \
+            --apk android/app/build/outputs/apk/release/app-release.apk \
+            --expected-package it.digitalygo.orca \
+            --expected-version "$EXPECTED_VERSION" \
+            --expected-version-code "$EXPECTED_VERSION_CODE" \
+            --expected-signer-sha256 "$ORCA_ANDROID_SIGNER_SHA256" \
+            --commit "$EXPECTED_COMMIT" \
+            --tag "$EXPECTED_TAG" \
+            --apksigner "$BUILD_TOOLS_DIR/apksigner" \
+            --aapt "$BUILD_TOOLS_DIR/aapt" \
+            --stage-dir "$RUNNER_TEMP/digitalygo-android-apk"
+
+      - name: Upload verified APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digitalygo-android-apk-v${{ steps.meta.outputs.version_code }}
+          path: ${{ runner.temp }}/digitalygo-android-apk/
+          if-no-files-found: error

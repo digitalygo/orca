@@ -29,6 +29,8 @@ concurrency:
 
 jobs:
   android-build:
+    # Store signing is limited to the canonical upstream repository.
+    if: github.repository == 'stablyai/orca'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -212,6 +214,7 @@ jobs:
   # seen, so a missed versionCode bump fails here, before anything is published.
   play-internal-upload:
     needs: android-build
+    if: success() && github.repository == 'stablyai/orca'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -270,7 +273,7 @@ jobs:
   # app signing key as Play installs and either channel can update the other.
   github-release:
     needs: [android-build, play-internal-upload]
-    if: needs.android-build.outputs.publish_release == 'true'
+    if: success() && github.repository == 'stablyai/orca' && needs.android-build.outputs.publish_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -465,6 +468,7 @@ jobs:
   # Advisory: a failed mirror only leaves the R2 copy of this APK missing.
   release-mirror-r2:
     needs: [android-build, github-release]
+    if: success() && github.repository == 'stablyai/orca'
     uses: ./.github/workflows/release-mirror-r2.yml
     with:
       tag: ${{ needs.android-build.outputs.tag }}

@@ -1,0 +1,410 @@
+name: Digitalygo Linux Package (build-only)
+
+# Fork-only, build-only Linux x64/arm64 packaging. Artifacts retain upstream
+# stablyai identity and update endpoints and must not be published.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Full 40-character commit SHA at the tip of digitalygo/orca's default branch
+        required: true
+        type: string
+    outputs:
+      source_sha:
+        description: Verified source commit built by this run
+        value: ${{ jobs.prepare.outputs.source_sha }}
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: digitalygo-linux-package-${{ inputs.ref || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'digitalygo/orca'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      source_sha: ${{ steps.source.outputs.source_sha }}
+    steps:
+      - name: Verify immutable trusted ref
+        id: source
+        shell: bash
+        env:
+          # Reusable workflows keep the caller's event name, so presence of the
+          # required workflow_call input is what distinguishes a caller-supplied ref.
+          REQUESTED_REF: ${{ inputs.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REPO_URL: https://github.com/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$REQUESTED_REF" ]]; then
+            source_ref="$REQUESTED_REF"
+            if [[ ! "$source_ref" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::workflow_call ref must be a full 40-character lowercase commit SHA, got '$source_ref'."
+              exit 1
+            fi
+          elif [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then
+            source_ref="$GITHUB_SHA"
+          else
+            echo "::error::Manual runs must be dispatched from the default branch ($DEFAULT_BRANCH), got $GITHUB_REF."
+            exit 1
+          fi
+
+          if [[ -z "$DEFAULT_BRANCH" ]]; then
+            echo "::error::Repository default branch is unavailable."
+            exit 1
+          fi
+          scratch="$RUNNER_TEMP/vet-source-ref"
+          rm -rf "$scratch"
+          git init -q --bare "$scratch"
+          default_ref="refs/heads/$DEFAULT_BRANCH"
+          fetched_ref="refs/remotes/origin/$DEFAULT_BRANCH"
+          # Fetch only the default-branch tip, without tags or ancestry.
+          git -C "$scratch" fetch -q --no-tags --depth=1 --filter=tree:0 "$REPO_URL" \
+            "+$default_ref:$fetched_ref"
+          default_sha="$(git -C "$scratch" rev-parse --verify "${fetched_ref}^{commit}")"
+          if [[ "$source_ref" != "$default_sha" ]]; then
+            echo "::error::Commit $source_ref is not the exact default-branch SHA of $GITHUB_REPOSITORY ($DEFAULT_BRANCH is $default_sha); refusing to build it."
+            exit 1
+          fi
+          echo "source_sha=$source_ref" >> "$GITHUB_OUTPUT"
+          echo "Verified $GITHUB_REPOSITORY default-branch commit $source_ref"
+
+  package:
+    name: package ${{ matrix.platform }}
+    needs: prepare
+    if: github.repository == 'digitalygo/orca' && needs.prepare.outputs.source_sha != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            platform: linux-x64
+            app_dir: dist/linux-unpacked
+            appimage_name: orca-linux.AppImage
+            manifest_name: latest-linux.yml
+            deb_arch: amd64
+            rpm_arch: x86_64
+            arm64_release: ''
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux-arm64
+            app_dir: dist/linux-arm64-unpacked
+            appimage_name: orca-linux-arm64.AppImage
+            manifest_name: latest-linux-arm64.yml
+            deb_arch: arm64
+            rpm_arch: aarch64
+            arm64_release: '1'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      NODE_OPTIONS: --max-old-space-size=4096
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+      LINUX_APP_DIR: ${{ matrix.app_dir }}
+      LINUX_APPIMAGE: ${{ matrix.appimage_name }}
+      LINUX_MANIFEST: ${{ matrix.manifest_name }}
+      LINUX_DEB_ARCH: ${{ matrix.deb_arch }}
+      LINUX_RPM_ARCH: ${{ matrix.rpm_arch }}
+      ORCA_LINUX_ARM64_RELEASE: ${{ matrix.arm64_release }}
+      # Fork artifacts are build-only: never inject official release telemetry identity or keys.
+      ORCA_BUILD_IDENTITY: ''
+      ORCA_POSTHOG_WRITE_KEY: ''
+      ORCA_DIAGNOSTICS_TOKEN_URL: ''
+    steps:
+      - name: Checkout verified source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Confirm checked-out commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [[ "$actual" != "$SOURCE_SHA" ]]; then
+            echo "::error::Checked out $actual, expected verified source $SOURCE_SHA."
+            exit 1
+          fi
+          if [[ -e config/tsconfig.relay.json ]]; then
+            echo "::error::This ref predates #27215 and still ships the SSH relay; refusing to package it."
+            exit 1
+          fi
+
+      - name: Resolve exact toolchain versions
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          node_version="$(node -e "const fs=require('node:fs');const text=fs.readFileSync('src/shared/node-runtime/node-runtime-pin.ts','utf8');const match=/export const NODE_RUNTIME_PIN[\\s\\S]*?version:\\s*'([^']+)'/.exec(text);if(!match)process.exit(1);process.stdout.write(match[1])")"
+          pnpm_version="$(node -e "const p=require('./package.json');const match=/^pnpm@([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?)(?:\\+sha\\d+\\.[0-9a-f]+)?$/.exec(p.packageManager||'');if(!match)process.exit(1);process.stdout.write(match[1])")"
+          [[ "$node_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Missing exact Node version in src/shared/node-runtime/node-runtime-pin.ts."; exit 1; }
+          [[ "$pnpm_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Missing exact pnpm version in package.json packageManager."; exit 1; }
+          echo "node_version=$node_version" >> "$GITHUB_OUTPUT"
+          echo "pnpm_version=$pnpm_version" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
+        with:
+          install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ steps.toolchain.outputs.node_version }}
+          package-manager-cache: false
+
+      - name: Verify managed runner prerequisites
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          EXPECTED_NODE_VERSION: ${{ steps.toolchain.outputs.node_version }}
+          EXPECTED_PNPM_VERSION: ${{ steps.toolchain.outputs.pnpm_version }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+          [[ "$RUNNER_OS" == "Linux" ]] || fail "Expected a Linux runner, got $RUNNER_OS."
+          case "$RUNNER_ARCH:$TARGET_ARCH" in
+            X64:x64|ARM64:arm64) ;;
+            *) fail "Expected native $TARGET_ARCH runner for linux-$TARGET_ARCH, got $RUNNER_ARCH on $RUNNER_OS." ;;
+          esac
+          node_version="$(node --version)"
+          [[ "$node_version" == "v$EXPECTED_NODE_VERSION" ]] || fail "Expected Node v$EXPECTED_NODE_VERSION from repository pin, got $node_version."
+          pnpm_version="$(pnpm --version)"
+          [[ "$pnpm_version" == "$EXPECTED_PNPM_VERSION" ]] || fail "Expected pnpm $EXPECTED_PNPM_VERSION from packageManager pin, got $pnpm_version."
+          missing=()
+          for cmd in git bash python3 cc c++ make cargo rustc rustup docker dpkg-deb fakeroot rpmbuild rpm2cpio cpio xvfb-run ldconfig; do
+            command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+          done
+          if (( ${#missing[@]} > 0 )); then
+            fail "Missing non-provisionable host tools for Linux native packaging on this runner: ${missing[*]}. Host package management and sudo are forbidden; use an approved compatible managed base or user-space provisioning before packaging."
+          fi
+          for lib in libgtk-3.so.0 libnss3.so libgbm.so.1 libasound.so.2 libatk-1.0.so.0 libatk-bridge-2.0.so.0 libcups.so.2 libdrm.so.2 libxkbcommon.so.0 libXcomposite.so.1 libXdamage.so.1 libXfixes.so.3 libXrandr.so.2; do
+            ldconfig -p | grep -F "$lib" >/dev/null || fail "Missing non-provisionable Electron system library $lib on this runner; host package management is forbidden."
+          done
+          docker info >/dev/null 2>&1 || fail "Docker daemon is unavailable; Linux native helper builds require Docker and host service mutation is forbidden."
+          if ! python3 - <<'PY'
+          import gi
+          gi.require_version("Atspi", "2.0")
+          from gi.repository import Atspi
+          PY
+          then
+            fail "Missing non-provisionable Python GI/AT-SPI bindings (python3-gi, gir1.2-atspi-2.0) required by verify:computer-native. Host apt/sudo is forbidden; provide an approved managed base or user-space bindings."
+          fi
+          echo "Verified Node $node_version, pnpm $pnpm_version, native $TARGET_ARCH runner capabilities."
+
+      - name: Install pinned node-gyp in job-local prefix
+        shell: bash
+        env:
+          NODE_GYP_VERSION: 11.5.0
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/orca-node-gyp"
+          rm -rf "$prefix"
+          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund --save-exact --package-lock=true --registry=https://registry.npmjs.org "node-gyp@$NODE_GYP_VERSION"
+          npm audit signatures --prefix "$prefix" --registry=https://registry.npmjs.org
+          gyp_bin="$prefix/node_modules/node-gyp/bin/node-gyp.js"
+          test -f "$gyp_bin"
+          actual="$("$prefix/node_modules/.bin/node-gyp" --version)"
+          [[ "$actual" == "$NODE_GYP_VERSION" ]] || { echo "::error::Expected node-gyp $NODE_GYP_VERSION, got $actual."; exit 1; }
+          echo "npm_config_node_gyp=$gyp_bin" >> "$GITHUB_ENV"
+
+      - name: Install pinned Rust toolchain from repository declaration
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(node -e "const fs=require('node:fs');const text=fs.readFileSync('native/rust-toolchain.toml','utf8');const match=/channel\\s*=\\s*\"([^\"]+)\"/.exec(text);if(!match)process.exit(1);process.stdout.write(match[1])")"
+          rustup toolchain install "$toolchain" --profile minimal --component clippy
+          (
+            cd native
+            [[ "$(rustup show active-toolchain | awk '{print $1}')" == "$toolchain"* ]] || { echo "::error::Active Rust toolchain does not match native/rust-toolchain.toml ($toolchain)."; exit 1; }
+            rustc --version
+          )
+
+      - name: Resolve source metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::package.json version '$version' is not valid SemVer for artifact naming."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "source_date_epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+
+      - name: Install desktop dependencies
+        shell: bash
+        run: bash .github/scripts/install-desktop-dependencies.sh
+
+      - name: Install mobile dependencies
+        shell: bash
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          git -C "$GITHUB_WORKSPACE" diff --exit-code -- mobile/package.json mobile/pnpm-lock.yaml mobile/pnpm-workspace.yaml
+
+      - name: Build pinned Bun AOT runtime asset
+        uses: ./.github/actions/build-bun-aot-runtime-asset
+        with:
+          out-dir: .build/bun-aot-runtime
+
+      - name: Build Linux release inputs
+        shell: bash
+        env:
+          ORCA_BUILD_COMMIT: ${{ needs.prepare.outputs.source_sha }}
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+        run: pnpm run build:release
+
+      - name: Package Linux artifacts without publishing
+        shell: bash
+        env:
+          ORCA_BUILD_COMMIT: ${{ needs.prepare.outputs.source_sha }}
+          ORCA_REUSE_PREPARED_NATIVE_RUNTIME: '1'
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+          XZ_DEFAULTS: --threads=4 --block-size=64MiB
+          ORCA_BUNDLED_BUN_AOT_RUNTIME: .build/bun-aot-runtime/orca-runtime-linux-${{ matrix.arch }}
+          ORCA_REQUIRE_BUNDLED_BUN_AOT_RUNTIME: '1'
+          ORCA_REQUIRE_ORCAD_TEMPLATE: ''
+        run: |
+          set -euo pipefail
+          test -s "$ORCA_BUNDLED_BUN_AOT_RUNTIME"
+          node config/scripts/native-build/node-addons/ensure-native-runtime.mjs --runtime=electron
+          pnpm exec electron-builder --config config/electron-builder.config.cjs \
+            --linux AppImage deb rpm --${{ matrix.arch }} --publish never
+
+      - name: Validate Linux artifacts
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          for required in \
+            "$LINUX_MANIFEST" \
+            "$LINUX_APPIMAGE" \
+            "orca-ide_${VERSION}_${LINUX_DEB_ARCH}.deb" \
+            "orca-ide-${VERSION}.${LINUX_RPM_ARCH}.rpm"; do
+            if [[ ! -s "dist/$required" ]]; then
+              echo "::error::Missing or empty Linux artifact: dist/$required"
+              exit 1
+            fi
+          done
+          echo "Verified generated Linux artifacts:"
+          ls -l dist/"$LINUX_MANIFEST" dist/"$LINUX_APPIMAGE" \
+            "dist/orca-ide_${VERSION}_${LINUX_DEB_ARCH}.deb" \
+            "dist/orca-ide-${VERSION}.${LINUX_RPM_ARCH}.rpm"
+
+      - name: Smoke packaged CLI
+        shell: bash
+        run: node config/scripts/desktop-distribution/runtime-verification/smoke-packaged-cli.mjs --app-dir="$LINUX_APP_DIR"
+
+      - name: Smoke packaged hang watchdog worker
+        shell: bash
+        run: xvfb-run --auto-servernum node config/scripts/desktop-distribution/runtime-verification/smoke-packaged-hang-watchdog-worker.mjs --app-dir="$LINUX_APP_DIR"
+
+      - name: Verify root-package marker payloads
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          deb="dist/orca-ide_${VERSION}_${LINUX_DEB_ARCH}.deb"
+          rpm="dist/orca-ide-${VERSION}.${LINUX_RPM_ARCH}.rpm"
+          deb_marker="$(dpkg-deb --fsys-tarfile "$deb" | tar -xOf - ./opt/Orca/resources/package-type)"
+          rpm_marker="$(rpm2cpio "$rpm" | cpio --quiet --extract --to-stdout ./opt/Orca/resources/package-type)"
+          [[ "$deb_marker" == "deb" ]] || { echo "Expected deb marker, got: $deb_marker"; exit 1; }
+          [[ "$rpm_marker" == "rpm" ]] || { echo "Expected rpm marker, got: $rpm_marker"; exit 1; }
+          if dpkg-deb --fsys-tarfile "$deb" | tar -t | grep '/resources/node-runtime' >/dev/null; then
+            echo "The deb must not carry the AppImage Node runtime."
+            exit 1
+          fi
+          rpm_files="$(rpm2cpio "$rpm" | cpio --quiet -t)"
+          if grep '/resources/node-runtime' <<<"$rpm_files" >/dev/null; then
+            echo "The rpm must not carry the AppImage Node runtime."
+            exit 1
+          fi
+          if grep -F 'usr/lib/.build-id' <<<"$rpm_files" >/dev/null; then
+            echo "The rpm must not carry /usr/lib/.build-id links."
+            exit 1
+          fi
+          appimage_root="$(mktemp -d)"
+          trap 'rm -rf "$appimage_root"' EXIT
+          (cd "$appimage_root" && "$GITHUB_WORKSPACE/dist/$LINUX_APPIMAGE" --appimage-extract 'resources/node-runtime/bin/node' >/dev/null)
+          test -x "$appimage_root/squashfs-root/resources/node-runtime/bin/node"
+          "$appimage_root/squashfs-root/resources/node-runtime/bin/node" --version
+
+      - name: Record build-only publication blockers
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Digitalygo Linux build-only dry-run (${{ matrix.arch }})"
+            echo
+            echo "**Not publishable.** This artifact retains upstream identity and update/telemetry URLs."
+            echo "- Source commit: $SOURCE_SHA"
+            echo "- Package version: $VERSION"
+            echo "- Update manifest: $LINUX_MANIFEST"
+            echo "- AppImage: $LINUX_APPIMAGE"
+            echo "- Deb: orca-ide_${VERSION}_${LINUX_DEB_ARCH}.deb"
+            echo "- RPM: orca-ide-${VERSION}.${LINUX_RPM_ARCH}.rpm"
+            echo "- Official telemetry build constants: empty (ORCA_BUILD_IDENTITY, ORCA_POSTHOG_WRITE_KEY, ORCA_DIAGNOSTICS_TOKEN_URL)"
+            if [[ -f "$LINUX_APP_DIR/resources/app-update.yml" ]]; then
+              echo "- Generated app-update.yml still contains upstream update identity:"
+              echo '```yaml'
+              sed -n '1,20p' "$LINUX_APP_DIR/resources/app-update.yml"
+              echo '```'
+            else
+              echo "- app-update.yml was not generated; runtime update code still points at stablyai/orca."
+            fi
+            echo "- Production blockers: upstream app id com.stablyai.orca, upstream GitHub release/update endpoints, stablyai plugin/release links, and no independent Digitalygo update destination or signing identity."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Stage Linux artifacts
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          out=".build/digitalygo-linux-artifacts"
+          rm -rf "$out"
+          mkdir -p "$out"
+          cp "dist/$LINUX_MANIFEST" "dist/$LINUX_APPIMAGE" \
+            "dist/orca-ide_${VERSION}_${LINUX_DEB_ARCH}.deb" \
+            "dist/orca-ide-${VERSION}.${LINUX_RPM_ARCH}.rpm" "$out/"
+          shopt -s nullglob
+          blockmaps=(dist/*.blockmap)
+          if (( ${#blockmaps[@]} > 0 )); then
+            cp "${blockmaps[@]}" "$out/"
+          fi
+          shopt -u nullglob
+          ls -l "$out"
+
+      - name: Upload digitalygo-linux-${{ matrix.arch }} build-only artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digitalygo-linux-${{ matrix.arch }}
+          path: .build/digitalygo-linux-artifacts/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true

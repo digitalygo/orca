@@ -1,0 +1,252 @@
+name: Digitalygo release preflight
+
+# Manual default-branch preparation only. Builds artifacts; never publishes or dispatches.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: digitalygo-release-preflight-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-source:
+    name: Verify default-branch source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Require digitalygo/orca default branch and pin event SHA
+        id: source
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$REPOSITORY" != "digitalygo/orca" ]]; then
+            echo "::error title=Wrong repository::Release preflight only runs in digitalygo/orca, got $REPOSITORY."
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
+            echo "::error title=Wrong trigger::Release preflight only runs from workflow_dispatch, got $EVENT_NAME."
+            exit 1
+          fi
+          expected_ref="refs/heads/${DEFAULT_BRANCH}"
+          if [[ "$EVENT_REF" != "$expected_ref" ]]; then
+            echo "::error title=Refusing non-default ref::Release preflight must run from ${expected_ref}, got $EVENT_REF."
+            exit 1
+          fi
+          if [[ ! "$EVENT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=Invalid source SHA::Expected a 40-character lowercase commit SHA, got '$EVENT_SHA'."
+            exit 1
+          fi
+          echo "sha=$EVENT_SHA" >> "$GITHUB_OUTPUT"
+          echo "Pinned digitalygo/orca event SHA $EVENT_SHA from $EVENT_REF."
+
+  server-artifact:
+    name: Build server artifacts (Node)
+    needs: verify-source
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/orca-server-artifact.yml
+    with:
+      ref: ${{ needs.verify-source.outputs.sha }}
+      standalone_bun: false
+
+  server-verify:
+    name: Verify server artifacts and checksums
+    needs:
+      - verify-source
+      - server-artifact
+    if: ${{ !cancelled() && needs.server-artifact.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require packed server output
+        shell: bash
+        env:
+          SERVER_PACKED: ${{ needs.server-artifact.outputs.packed }}
+        run: |
+          set -euo pipefail
+          if [[ "$SERVER_PACKED" != "true" ]]; then
+            echo "::error title=Server artifact not packed::orca-server-artifact.yml did not report packed=true (got '${SERVER_PACKED:-unset}'); refusing to pass release preflight."
+            exit 1
+          fi
+      - name: Download server artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: orca-server-linux-*
+          path: server-artifacts
+          merge-multiple: true
+      - name: Verify both checksummed server assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd server-artifacts
+          for arch in x64 arm64; do
+            archive="orca-server-linux-${arch}.tar.gz"
+            checksum="${archive}.sha256"
+            if [[ ! -s "$archive" ]]; then
+              echo "::error title=Missing server asset::Expected non-empty $archive."
+              exit 1
+            fi
+            if [[ ! -s "$checksum" ]]; then
+              echo "::error title=Missing server checksum::Expected non-empty $checksum."
+              exit 1
+            fi
+            lines="$(wc -l < "$checksum" | tr -d '[:space:]')"
+            if [[ "$lines" != "1" ]]; then
+              echo "::error title=Invalid server checksum::Expected exactly one checksum entry in $checksum, found '$lines'."
+              exit 1
+            fi
+            if ! awk -v archive="$archive" 'NF == 2 && $2 == archive && $1 ~ /^[0-9a-f]{64}$/ { ok = 1 } END { exit !ok }' "$checksum"; then
+              echo "::error title=Invalid server checksum::Expected a SHA-256 entry naming $archive in $checksum."
+              exit 1
+            fi
+            sha256sum --check "$checksum"
+          done
+          ls -l orca-server-linux-x64.tar.gz orca-server-linux-x64.tar.gz.sha256 \
+            orca-server-linux-arm64.tar.gz orca-server-linux-arm64.tar.gz.sha256
+
+  linux-package:
+    name: Build Linux packages (build-only)
+    needs: verify-source
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/digitalygo-linux-package.yml
+    with:
+      ref: ${{ needs.verify-source.outputs.sha }}
+
+  linux-verify:
+    name: Verify Linux build-only artifacts
+    needs:
+      - verify-source
+      - linux-package
+    if: ${{ !cancelled() && needs.linux-package.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Download Linux x64 build-only artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: digitalygo-linux-x64
+          path: linux-artifacts/x64
+      - name: Download Linux arm64 build-only artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: digitalygo-linux-arm64
+          path: linux-artifacts/arm64
+      - name: Verify Linux build-only artifacts are present
+        shell: bash
+        run: |
+          set -euo pipefail
+          verify_arch() {
+            local arch="$1"
+            local dir="$2"
+            shift 2
+            local pattern
+            local -a files
+            for pattern in "$@"; do
+              mapfile -t files < <(compgen -G "$dir/$pattern" || true)
+              if (( ${#files[@]} != 1 )); then
+                echo "::error title=Missing Linux artifact::Expected exactly one $pattern for $arch in $dir, found ${#files[@]}."
+                exit 1
+              fi
+              if [[ ! -s "${files[0]}" ]]; then
+                echo "::error title=Empty Linux artifact::${files[0]} is empty."
+                exit 1
+              fi
+            done
+          }
+          verify_arch x64 linux-artifacts/x64 \
+            'latest-linux.yml' \
+            'orca-linux.AppImage' \
+            'orca-ide_*_amd64.deb' \
+            'orca-ide-*.x86_64.rpm'
+          verify_arch arm64 linux-artifacts/arm64 \
+            'latest-linux-arm64.yml' \
+            'orca-linux-arm64.AppImage' \
+            'orca-ide_*_arm64.deb' \
+            'orca-ide-*.aarch64.rpm'
+
+  preflight-summary:
+    name: Report preflight summary
+    needs:
+      - verify-source
+      - server-artifact
+      - server-verify
+      - linux-package
+      - linux-verify
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Write preflight summary
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.verify-source.outputs.sha }}
+          VERIFY_SOURCE_RESULT: ${{ needs.verify-source.result }}
+          SERVER_RESULT: ${{ needs.server-artifact.result }}
+          SERVER_PACKED: ${{ needs.server-artifact.outputs.packed }}
+          SERVER_VERIFY_RESULT: ${{ needs.server-verify.result }}
+          LINUX_RESULT: ${{ needs.linux-package.result }}
+          LINUX_VERIFY_RESULT: ${{ needs.linux-verify.result }}
+        run: |
+          set -euo pipefail
+          sha="${SOURCE_SHA:-unavailable}"
+          write() {
+            printf '%s\n' "$*" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          server_state="FAILED (build=${SERVER_RESULT}, packed=${SERVER_PACKED:-unset}, verify=${SERVER_VERIFY_RESULT})"
+          if [[ "$SERVER_RESULT" == "success" && "$SERVER_PACKED" == "true" && "$SERVER_VERIFY_RESULT" == "success" ]]; then
+            server_state="PASSED (Node default; both linux-x64 and linux-arm64 tarballs and SHA-256 checksums verified)"
+          fi
+          linux_state="FAILED (build=${LINUX_RESULT}, verify=${LINUX_VERIFY_RESULT})"
+          if [[ "$LINUX_RESULT" == "success" && "$LINUX_VERIFY_RESULT" == "success" ]]; then
+            linux_state="PASSED build-only (x64 and arm64 artifacts present; NOT PUBLISHABLE)"
+          fi
+          write "## Digitalygo release preflight"
+          write ""
+          write "- Source: \`digitalygo/orca\` default branch, pinned event SHA \`${sha}\`."
+          write "- Trigger: manual workflow_dispatch only. Artifacts only; no tags, releases, pushes, or dispatches."
+          write ""
+          write "### Target status"
+          write ""
+          write "- Server (Node default): ${server_state}."
+          write "- Linux desktop x64/arm64: ${linux_state}. Limitation: build-only artifacts retain upstream identity and update endpoints; the called workflow uses read-only permissions, \`--publish never\`, and artifact upload only. These artifacts are not publishable."
+          write "- Apple targets: PREPARED AS PAUSED, NOT TESTED. No Apple jobs, triggers, runners, or credential lookups are part of this preflight."
+          write "- Android: Separate \`digitalygo-android-apk.yml\` path, not touched or run by this preflight; Android publication is separate."
+          write ""
+          write "### Policy bundle and pending release gates"
+          write ""
+          write "- Release automation, trigger build, and desktop publisher: PENDING. No canonical Digitalygo release automation, trigger-build workflow, or desktop auto-publisher is added in this slice; inherited upstream \`release-cut.yml\` remains limited to \`stablyai/orca\`."
+          write "- Desktop publisher policy gap: NOT ENABLED. Functional feed and artifact blockers remain: upstream app identity \`com.stablyai.orca\`, upstream update/release endpoints, no Digitalygo signing or update feed, and build-only Linux artifacts that are not distributable. This preflight has no release side effects."
+          write "- Apple (iOS/macOS) store signing: Paused and not tested. Inherited \`mobile-ios-release.yml\` store-signing and release jobs are limited to \`stablyai/orca\`."
+          write "- Android store signing: Inherited \`mobile-android-release.yml\` Google Play and release jobs are limited to \`stablyai/orca\`; the direct APK publication path stays separate in \`digitalygo-android-apk.yml\`."
+          write "- Docker publish: Not applicable; this preflight produces no container image."
+          write "- Vulnerability monitoring: \`digitalygo-weekly-vulnerabilities.yml\` and the mandatory \`.security/vulnerabilities.json\` register are present; the root directory guard allowlists \`.security\` only. No weekly run or cutover is performed by this preflight."
+          write "- Runner placement: repository visibility is public; all jobs use compatible GitHub-hosted runners. No self-hosted runners or secrets are used."
+          write "- CODEOWNERS: new \`digitalygo-*.yml\` workflows are scoped to @lucanori and @lorenzocamporesi after API write-access verification."
+          if [[ "$VERIFY_SOURCE_RESULT" != "success" || "$SERVER_RESULT" != "success" || "$SERVER_PACKED" != "true" || "$SERVER_VERIFY_RESULT" != "success" || "$LINUX_RESULT" != "success" || "$LINUX_VERIFY_RESULT" != "success" ]]; then
+            echo "::error title=Release preflight failed::One or more required preflight stages failed or were skipped; see the preflight summary."
+            exit 1
+          fi
+          write ""
+          write "Preflight completed: server and Linux build-only artifacts verified; Apple targets paused and not tested; release trigger and publisher pending."

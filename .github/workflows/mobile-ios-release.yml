@@ -32,6 +32,8 @@ concurrency:
 
 jobs:
   ios-build:
+    # Store signing is limited to the canonical upstream repository.
+    if: github.repository == 'stablyai/orca'
     # Xcode 27.1's iOS SDK enables iPhone Duo resizing; Expo SDK 55 requires Swift 6 syntax.
     runs-on: xcode-27
     # Archive + upload is ~30–40m when healthy; 90m leaves margin for setup.
@@ -202,6 +204,7 @@ jobs:
   ios-symbols-release:
     name: Publish source maps and symbols
     needs: ios-build
+    if: success() && github.repository == 'stablyai/orca'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # A failed upload costs readable stacks; it must not mark a shipped build's run as failed.
@@ -243,6 +246,7 @@ jobs:
   ios-distribute:
     name: Distribute to external TestFlight testers
     needs: ios-build
+    if: success() && github.repository == 'stablyai/orca'
     runs-on: ubuntu-latest
     # Fastlane's processing wait fails after 20m; this outer bound leaves setup
     # margin without allowing App Store Connect polling to hang for hours.

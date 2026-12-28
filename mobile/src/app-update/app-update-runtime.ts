@@ -3,6 +3,7 @@ import * as Linking from 'expo-linking'
 import { useSyncExternalStore } from 'react'
 import { AppState, Platform } from 'react-native'
 import { OrcaPlayStorePresence } from '../../modules/orca-play-store-presence/src'
+import { isDigitalygoAndroidPackage } from '../digitalygo/android-package'
 import {
   loadAppUpdatePreferences,
   saveAppUpdateCheck,
@@ -31,6 +32,10 @@ export const isGooglePlayInstall =
 /** The channel that installed this binary. */
 function resolveAppUpdateSource(): AppUpdateSource | null {
   if (Platform.OS === 'android') {
+    // The fork's first beta has no safe update destination; never fall back to upstream releases.
+    if (isDigitalygoAndroidPackage()) {
+      return null
+    }
     if (isGooglePlayInstall) {
       return null
     }

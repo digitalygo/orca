@@ -1,0 +1,152 @@
+name: Digitalygo weekly vulnerability monitoring
+
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: digitalygo-weekly-vulnerabilities-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ORCA_BACKGROUND_LAUNCH: '1'
+  TRIVY_IMAGE: aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+
+jobs:
+  scan:
+    name: Scan trusted default branch source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      status_json: ${{ steps.export.outputs.status_json }}
+    steps:
+      - name: Require trusted default branch
+        env:
+          EVENT_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          expected="refs/heads/${DEFAULT_BRANCH}"
+          if [ "$EVENT_REF" != "$expected" ]; then
+            echo "::error title=Refusing non-default ref::Weekly vulnerability scanning only runs on ${expected}."
+            exit 1
+          fi
+
+      - name: Check out the scanned revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Use the pinned Python runtime
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: config/scripts/dependency-security/weekly-monitoring/.python-version
+
+      - name: Verify the pinned Python runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="$(tr -d '\r\n' < config/scripts/dependency-security/weekly-monitoring/.python-version)"
+          actual="$(python3 -c 'import platform; print(platform.python_version())')"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error title=Python version mismatch::Expected ${expected}, found ${actual}."
+            exit 1
+          fi
+
+      - name: Scan source lockfiles and evaluate findings
+        id: scan
+        env:
+          GITHUB_REF_VALUE: ${{ github.ref }}
+          GITHUB_SHA_VALUE: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 config/scripts/dependency-security/weekly-monitoring/weekly_scan.py \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --inventory config/scripts/dependency-security/weekly-monitoring/inventory.json \
+            --register .security/vulnerabilities.json \
+            --trivy-image "$TRIVY_IMAGE" \
+            --branch-ref "$GITHUB_REF_VALUE" \
+            --expected-commit "$GITHUB_SHA_VALUE" \
+            --temp-root "$RUNNER_TEMP" \
+            --status-output "$RUNNER_TEMP/weekly-status.json"
+
+      - name: Export sanitized status for reporter
+        id: export
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -s "$RUNNER_TEMP/weekly-status.json" ]; then
+            status="$(tr -d '\n' < "$RUNNER_TEMP/weekly-status.json")"
+            printf 'status_json=%s\n' "$status" >> "$GITHUB_OUTPUT"
+          fi
+
+  report:
+    name: Report weekly vulnerability issue
+    needs: scan
+    if: ${{ always() && needs.scan.result != 'cancelled' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Require trusted default branch
+        env:
+          EVENT_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          expected="refs/heads/${DEFAULT_BRANCH}"
+          if [ "$EVENT_REF" != "$expected" ]; then
+            echo "::error title=Refusing non-default ref::Weekly vulnerability reporting only runs on ${expected}."
+            exit 1
+          fi
+
+      - name: Check out the trusted reporter script
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            config/scripts/dependency-security/weekly-monitoring
+
+      - name: Use the pinned Python runtime
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: config/scripts/dependency-security/weekly-monitoring/.python-version
+
+      - name: Verify the pinned Python runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="$(tr -d '\r\n' < config/scripts/dependency-security/weekly-monitoring/.python-version)"
+          actual="$(python3 -c 'import platform; print(platform.python_version())')"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error title=Python version mismatch::Expected ${expected}, found ${actual}."
+            exit 1
+          fi
+
+      - name: Open or update the weekly vulnerability issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SCAN_STATUS_JSON: ${{ needs.scan.outputs.status_json }}
+          SCAN_JOB_RESULT: ${{ needs.scan.result }}
+          SCAN_BRANCH_REF: ${{ github.ref }}
+          SCAN_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 config/scripts/dependency-security/weekly-monitoring/weekly_report.py \
+            --api-url "$GITHUB_API_URL" \
+            --repository "$GITHUB_REPOSITORY" \
+            --branch-ref "$SCAN_BRANCH_REF" \
+            --commit "$SCAN_COMMIT" \
+            --scan-job-result "$SCAN_JOB_RESULT"
