@@ -38,6 +38,8 @@ All inherited upstream release signing workflows guard jobs with `github.reposit
 - [workflows/mobile-ios-release.yml](workflows/mobile-ios-release.yml)
 - [workflows/mobile-android-release.yml](workflows/mobile-android-release.yml)
 
+The upstream R2 mirror and signed Linux APT/RPM publication, Bun Linux server release publisher, and macOS daemon JIT publisher are upstream-repository-only. The Bun Linux server PR build remains unprivileged and available. Upstream mobile web page signing and forwarding of its signing key are upstream-repository-only; Digitalygo has not approved a fork page-signing key or publication. The newly added automatic issue-kind labeler is also upstream-only. The inherited PR-linked-issue sweep retains its existing fork-removal scope (the first 100 queried comments); the expanded deletion of unloaded comments is upstream-only. This does not disable pre-existing fork CI validation.
+
 ## Exceptions and approval status
 
 - No policy exceptions are approved or recorded in this document.

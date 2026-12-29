@@ -37,6 +37,7 @@ export function registerGitHubWorkItemHandlers(
       args: {
         repoPath: string
         repoId?: string | null
+        repoOwnerExecutionHostId?: string
         sourceContext?: TaskSourceContext | null
         number: number
         ownerRepo?: GitHubOwnerRepo
@@ -96,6 +97,7 @@ export function registerGitHubWorkItemHandlers(
         query?: string
         page?: number
         noCache?: boolean
+        skipExhausted?: boolean
         /** A Tasks Refresh/Retry/search or single-repo open: a user act that may start the distro. */
         wakeWslDistro?: boolean
       }
@@ -113,7 +115,7 @@ export function registerGitHubWorkItemHandlers(
             args.page,
             repo.issueSourcePreference,
             getGitHubRepoConnectionId(repo),
-            args.noCache,
+            { noCache: args.noCache, skipExhausted: args.skipExhausted },
             ...getGitHubLocalGitOptionArgs(store, repo)
           ),
         { wake: args.wakeWslDistro === true }
@@ -162,6 +164,7 @@ export function registerGitHubWorkItemHandlers(
         type: 'issue' | 'pr'
         preview?: boolean
         speculative?: boolean
+        omitMergeSettings?: boolean
         /** A submit, pasted link or Refresh may start a stopped WSL distro. */
         wakeWslDistro?: boolean
       }
@@ -175,7 +178,11 @@ export function registerGitHubWorkItemHandlers(
           args.type,
           getGitHubRepoConnectionId(repo),
           getGitHubLocalGitOptionArgs(store, repo)[0],
-          { preview: args.preview === true, speculative: args.speculative === true }
+          {
+            preview: args.preview === true,
+            speculative: args.speculative === true,
+            omitMergeSettings: args.omitMergeSettings === true
+          }
         )
       return readGitHubRepoUnlessWslStopped(store, repo, read, {
         wake: args.wakeWslDistro === true
